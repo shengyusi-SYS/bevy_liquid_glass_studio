@@ -28,6 +28,8 @@ struct GlassUniform {
     glare_opposite_strength: f32,
     lighting_gain: f32,
     edge_feather: f32,
+    smooth_refraction: u32,
+    capture_origin: vec2<f32>,
     tint: vec4<f32>,
 };
 
@@ -245,14 +247,23 @@ fn shade_glass(position: vec2<f32>, distance: f32, gradient: vec2<f32>, coverage
     if coverage <= 0.0 {
         return vec4<f32>(0.0);
     }
-    let uv = position / max(glass.target_size, vec2<f32>(1.0));
+    let uv = (position - glass.capture_origin) / glass.target_size;
     let depth = max(-distance, 0.0);
     let thickness = max(glass.refraction_thickness * glass.scale_factor, 0.001);
     var refraction = 0.0;
     if glass.refraction_thickness > 0.0 && depth < thickness {
-        let incidence = asin(pow(clamp(1.0 - depth / thickness, 0.0, 1.0), 2.0));
-        let transmission = asin(sin(incidence) / max(glass.refractive_index, 1.0));
-        refraction = tan(incidence - transmission);
+        let index = max(glass.refractive_index, 1.0);
+        let t = depth / thickness;
+        if glass.smooth_refraction != 0u {
+            // Same peak as grazing incidence, but both ends meet the source
+            // with zero shift and zero slope, keeping strokes connected.
+            let bell = 4.0 * t * (1.0 - t);
+            refraction = bell * bell * sqrt(index * index - 1.0);
+        } else {
+            let incidence = asin(pow(1.0 - t, 2.0));
+            let transmission = asin(sin(incidence) / index);
+            refraction = tan(incidence - transmission);
+        }
     }
 
     let tint = vec4<f32>(linear_rgb_to_srgb(glass.tint.rgb), glass.tint.a);
@@ -262,7 +273,7 @@ fn shade_glass(position: vec2<f32>, distance: f32, gradient: vec2<f32>, coverage
         // Its DPR and aspect correction cancel Hphysical for displacement:
         // logical shift = local_gradient * edge_factor * distance * sqrt(2)*1000.
         let normal_length = length(gradient) * glass.lighting_gain;
-        let offset = -gradient * refraction * glass.refraction_distance * REFERENCE_NORMAL_SCALE * glass.scale_factor / max(glass.target_size, vec2<f32>(1.0));
+        let offset = -gradient * refraction * glass.refraction_distance * REFERENCE_NORMAL_SCALE * glass.scale_factor / glass.target_size;
         var blur_mix = clamp(depth / thickness, 0.0, 1.0);
         if glass.blur_edge != 0u {
             blur_mix = 1.0;

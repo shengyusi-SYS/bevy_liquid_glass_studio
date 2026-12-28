@@ -48,6 +48,9 @@ pub struct GlassStyle {
     pub refraction_distance: f32,
     /// Refractive index. Glass is approximately `1.4` to `1.5`.
     pub refractive_index: f32,
+    /// Bend fine detail continuously through the rim. The displacement peaks
+    /// halfway through the band and joins the surrounding image with zero slope.
+    pub smooth_refraction: bool,
     /// Chromatic dispersion gain; zero keeps RGB samples together.
     pub dispersion: f32,
     /// Whether the refracting rim also uses the blurred background.
@@ -85,6 +88,7 @@ impl Default for GlassStyle {
             refraction_thickness: 20.0,
             refraction_distance: 0.05,
             refractive_index: 1.4,
+            smooth_refraction: false,
             dispersion: 7.0,
             blur_edge: true,
             fresnel_range: 30.0,
@@ -103,6 +107,19 @@ impl Default for GlassStyle {
 }
 
 impl GlassStyle {
+    /// Maximum logical-pixel displacement across the rim, including
+    /// the outermost dispersion channel. Matches the glass shader.
+    pub fn max_refraction_offset(&self) -> f32 {
+        if self.refraction_thickness <= 0.0 {
+            return 0.0;
+        }
+        self.refraction_distance.abs()
+            * std::f32::consts::SQRT_2
+            * 1000.
+            * (self.refractive_index.max(1.).powi(2) - 1.).sqrt()
+            * (1. + 0.02 * self.dispersion.abs())
+    }
+
     /// The ordinary UI shadow corresponding to this style.
     pub fn box_shadow(&self) -> BoxShadow {
         BoxShadow::new(

@@ -8,7 +8,9 @@ use std::{
 
 use bevy::{
     asset::AssetEventSystems,
-    camera::{CameraMainTextureUsages, CompositingSpace, Hdr, RenderTarget},
+    camera::{
+        CameraMainTextureUsages, CompositingSpace, Hdr, RenderTarget, visibility::VisibilitySystems,
+    },
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     ui::UiSystems,
@@ -16,9 +18,10 @@ use bevy::{
 };
 
 use crate::{
-    GlassBackdrop, GlassBackdropRefresh, GlassBlurQuality, GlassGroup, GlassMember, GlassNode,
-    GlassStatistics,
+    GlassBackdrop, GlassBackdropRefresh, GlassBlurQuality, GlassGroup, GlassLayer, GlassMember,
+    GlassNode, GlassStatistics,
     group::{GlassGroupSystems, GroupMember, StandaloneMember},
+    layer::{self, LayerBackdrops},
     material::{self, GlassGroupMaterial, GlassMaterial, GlassUniform},
     material_cache::SharedGlassMaterials,
 };
@@ -35,6 +38,7 @@ impl Plugin for GlassUiPlugin {
     fn build(&self, app: &mut App) {
         material::register_shaders(app);
         app.init_resource::<SharedGlassMaterials>()
+            .init_resource::<LayerBackdrops>()
             .add_plugins((
                 UiMaterialPlugin::<GlassMaterial>::default(),
                 UiMaterialPlugin::<GlassGroupMaterial>::default(),
@@ -48,7 +52,12 @@ impl Plugin for GlassUiPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    prepare_backdrops.in_set(GlassUiSystems::PrepareBackdrops),
+                    (
+                        prepare_backdrops,
+                        layer::prepare.after(VisibilitySystems::VisibilityPropagate),
+                    )
+                        .chain()
+                        .in_set(GlassUiSystems::PrepareBackdrops),
                     synchronize_nodes.in_set(GlassUiSystems::Materials),
                 )
                     .chain()
@@ -66,6 +75,7 @@ pub(crate) struct BackdropImages {
     pub vertical: Option<Handle<Image>>,
     pub blurred: Handle<Image>,
     pub size: UVec2,
+    pub origin: UVec2,
     pub blur_size: Option<UVec2>,
     pub format: TextureFormat,
     pub blur_radius: f32,
@@ -74,8 +84,29 @@ pub(crate) struct BackdropImages {
     pub revision: u64,
     pub cache: Arc<BackdropCache>,
     target_scale: f32,
-    viewport: Option<(UVec2, UVec2, f32, f32)>,
+    pub viewport: Option<(UVec2, UVec2, f32, f32)>,
     compositing: Option<CompositingSpace>,
+}
+
+impl BackdropImages {
+    pub fn local(&self, images: &mut Assets<Image>, region: URect) -> Self {
+        // Refract composited pixels directly. The lower surfaces have
+        // already applied the camera blur, so both slots use this image.
+        let source = target_image(images, region.size(), self.format, true);
+        Self {
+            blurred: source.clone(),
+            source,
+            origin: region.min,
+            size: region.size(),
+            live: true,
+            blur_size: None,
+            blur_radius: 0.0,
+            downsampled: None,
+            vertical: None,
+            cache: default(),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +116,10 @@ pub(crate) struct BackdropCache {
 }
 
 impl BackdropCache {
+    pub fn updates(&self) -> u64 {
+        self.updates.load(Ordering::Relaxed)
+    }
+
     pub fn pending(&self, revision: u64) -> bool {
         self.rendered.load(Ordering::Relaxed) != revision
     }
@@ -153,7 +188,7 @@ fn prepare_backdrops(
     }
     for (entity, camera, settings, target, space, hdr, previous, mut usages) in &mut cameras {
         if let Some(previous) = previous {
-            statistics.backdrop_updates += previous.cache.updates.load(Ordering::Relaxed);
+            statistics.backdrop_updates += previous.cache.updates();
         }
         let Some(size) = camera
             .physical_target_size()
@@ -227,6 +262,7 @@ fn prepare_backdrops(
             );
             commands.entity(entity).insert(BackdropImages {
                 source,
+                origin: UVec2::ZERO,
                 downsampled,
                 vertical,
                 blurred,
@@ -340,6 +376,7 @@ fn synchronize_styles(
 struct NodeMaterialInputs {
     camera: Entity,
     size: UVec2,
+    origin: UVec2,
     scale: f32,
     source: AssetId<Image>,
     blurred: AssetId<Image>,
@@ -353,7 +390,8 @@ fn synchronize_nodes(
     mut image_events: MessageReader<AssetEvent<Image>>,
     mut material_events: MessageReader<AssetEvent<GlassMaterial>>,
     cameras: Query<&BackdropImages>,
-    groups: Query<Ref<GlassGroup>>,
+    layers: Res<LayerBackdrops>,
+    groups: Query<(Ref<GlassGroup>, Option<&GlassLayer>)>,
     nodes: Query<
         (
             Entity,
@@ -364,6 +402,7 @@ fn synchronize_nodes(
             &ComputedUiTargetCamera,
             Option<&MaterialNode<GlassMaterial>>,
             Option<&NodeMaterialInputs>,
+            Option<&GlassLayer>,
         ),
         (
             Or<(With<GlassNode>, With<StandaloneMember>)>,
@@ -387,7 +426,7 @@ fn synchronize_nodes(
         shared.retain_live(&materials);
     }
     shared.refresh_images(&changed_images, &mut materials);
-    for (entity, glass, member, standalone, computed, camera, material, previous) in &nodes {
+    for (entity, glass, member, standalone, computed, camera, material, previous, layer) in &nodes {
         let background = camera
             .get()
             .and_then(|camera| cameras.get(camera).ok().map(|backdrop| (camera, backdrop)));
@@ -399,33 +438,37 @@ fn synchronize_nodes(
             }
             continue;
         };
+        let group = standalone
+            .as_ref()
+            .and_then(|member| groups.get(member.group).ok());
+        let layer = group.as_ref().map_or(layer, |(_, layer)| *layer);
+        let target_size = backdrop.size;
+        let backdrop = layers.get(camera, layer).unwrap_or(backdrop);
         let inputs = NodeMaterialInputs {
+            origin: backdrop.origin,
             camera,
-            size: backdrop.size,
+            size: target_size,
             scale: computed.inverse_scale_factor().recip(),
             source: backdrop.source.id(),
             blurred: backdrop.blurred.id(),
         };
-        let group = standalone
-            .as_ref()
-            .and_then(|member| groups.get(member.group).ok());
         let changed = glass.as_ref().is_some_and(|value| value.is_changed())
             || member.as_ref().is_some_and(|value| value.is_changed())
             || standalone.as_ref().is_some_and(|value| value.is_changed())
-            || group.as_ref().is_some_and(|value| value.is_changed());
+            || group.as_ref().is_some_and(|(value, _)| value.is_changed());
         if !changed && material.is_some() && previous == Some(&inputs) {
             continue;
         }
         let (shape, style) = if let Some(glass) = &glass {
             (&glass.shape, &glass.style)
         } else {
-            let (Some(member), Some(group)) = (&member, &group) else {
+            let (Some(member), Some((group, _))) = (&member, &group) else {
                 continue;
             };
             (&member.shape, &group.style)
         };
-        let uniform =
-            GlassUniform::new(style, backdrop.size.as_vec2(), inputs.scale).with_shape(*shape);
+        let uniform = GlassUniform::new(style, target_size.as_vec2(), inputs.scale, backdrop)
+            .with_shape(*shape);
         let handle = shared.resolve(uniform, &backdrop.source, &backdrop.blurred, &mut materials);
         if material.is_none_or(|material| material.0 != handle) {
             commands.entity(entity).insert(MaterialNode(handle));

@@ -1,8 +1,10 @@
-//! A standalone glass node and a fused group, using ordinary Bevy UI.
+//! A lens on a glass panel and a fused group, using ordinary Bevy UI.
 //! Run `./examples/preview.sh minimal`.
 
 use bevy::prelude::*;
-use bevy_liquid_glass::{GlassBackdrop, GlassGroup, GlassMember, GlassNode, LiquidGlassPlugin};
+use bevy_liquid_glass::{
+    GlassBackdrop, GlassGroup, GlassLayer, GlassMember, GlassNode, LiquidGlassPlugin,
+};
 
 #[path = "support/native_gl.rs"]
 mod native_gl;
@@ -68,7 +70,7 @@ fn setup(mut commands: Commands) {
                     BackgroundColor(Color::srgba(0.1, 0.75, 0.9, 0.4)),
                 ));
             }
-            root.spawn(label("Single glass / fused group"));
+            root.spawn(label("Layered glass / fused group"));
             root.spawn((
                 Node {
                     width: px(350),
@@ -76,7 +78,17 @@ fn setup(mut commands: Commands) {
                 },
                 GlassNode::default(),
             ))
-            .with_child(label("GlassNode"));
+            // Sample the finished panel, then draw the sharp label last.
+            .with_child((
+                Node {
+                    width: px(166),
+                    height: px(68),
+                    ..tile.clone()
+                },
+                GlassNode::default(),
+                GlassLayer(1),
+                children![label("Glass lens")],
+            ));
             root.spawn((
                 Node {
                     column_gap: px(18),

@@ -3,9 +3,10 @@
 //! Add [`LiquidGlassPlugin`], put [`GlassBackdrop`] on a UI camera, then add
 //! [`GlassNode`] to ordinary UI nodes for independent surfaces. To fuse surfaces,
 //! put [`GlassMember`] descendants inside a [`GlassGroup`] container. The live
-//! backdrop is captured once and shared by all glass on that camera.
+//! backdrop is shared by default. Use [`GlassLayer`] to refract earlier UI or glass.
 
 mod group;
+mod layer;
 mod material;
 mod material_cache;
 mod render;
@@ -29,11 +30,24 @@ pub struct GlassNode {
     pub style: GlassStyle,
 }
 
+/// Opt into another live capture immediately before this layer's first
+/// visible surface. Add to a [`GlassNode`] or [`GlassGroup`] container.
+/// Equal IDs on the same camera share a local snapshot. IDs do not sort UI.
+/// Layer zero (the default) uses the camera's original [`GlassBackdrop`].
+/// Other layers sample the composited pixels directly, including any blur
+/// already applied by lower glass. No extra Gaussian passes are run.
+///
+/// Draw the lower glass first and any sharp labels after the overlay. Use
+/// another ID only when a surface needs to sample the previous result.
+#[derive(Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[reflect(Component, Default, Clone, PartialEq)]
+pub struct GlassLayer(pub u32);
+
 /// Shared background processing for the UI rendered by this camera.
 #[derive(Component, Reflect, Clone, Debug)]
 #[reflect(Component, Default, Clone)]
 pub struct GlassBackdrop {
-    /// Gaussian radius in logical pixels. All glass nodes on this camera share it.
+    /// Gaussian radius in logical pixels for the camera's base layer.
     pub blur_radius: f32,
     /// Optional full-target image. `None` captures the live scene and preceding UI.
     pub source: Option<Handle<Image>>,
@@ -70,7 +84,11 @@ pub struct GlassStatistics {
     pub membership_rebuilds: u64,
     /// Live shared materials used by independent nodes (group surfaces are separate).
     pub shared_materials: usize,
-    /// Completed capture/blur recordings across currently configured cameras.
+    /// Pixels allocated for the active local captures, excluding the base.
+    pub layer_pixels: u64,
+    /// Local capture textures allocated over the lifetime of the plugin.
+    pub layer_allocations: u64,
+    /// Completed capture/blur recordings across currently configured cameras and layers.
     pub backdrop_updates: u64,
 }
 
@@ -111,6 +129,7 @@ impl Plugin for LiquidGlassPlugin {
             .register_type::<GlassLighting>()
             .register_type::<GlassShadow>()
             .register_type::<GlassBackdrop>()
+            .register_type::<GlassLayer>()
             .register_type::<GlassBlurQuality>()
             .register_type::<GlassBackdropRefresh>()
             .register_type::<GlassStatistics>()

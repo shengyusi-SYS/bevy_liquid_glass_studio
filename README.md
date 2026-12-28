@@ -26,7 +26,7 @@ It provides `UiPassSegments` for capturing the backdrop between UI draws.
 ```toml
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["bevy_winit", "default_font", "x11", "wayland"] }
-bevy_liquid_glass = { git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git", tag = "v0.1.0" }
+bevy_liquid_glass = { git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git", branch = "main" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
@@ -45,9 +45,14 @@ See the [minimal example](examples/minimal.rs) for a runnable setup in this repo
 
 ## Rendering behavior
 
-- Each camera captures the scene and preceding UI before its first visible
-  glass surface. All glass on that camera shares the capture, and later UI
-  stays sharp. Set `GlassBackdrop.source` to use a full-target image instead.
+- By default, surfaces on a camera share the scene and UI drawn before the
+  first base surface. Set `GlassBackdrop.source` to supply a full-target image.
+- For a lens over glass, draw the panel before a `GlassNode` with `GlassLayer(1)`.
+  Draw labels before the lens to bend them or after it to keep them sharp.
+  For fine strokes, set `GlassStyle.smooth_refraction` to `true` so the image
+  meets the outside of the lens without a jump.
+  Nodes and groups with the same layer ID share one cropped copy per camera.
+  UI draw order controls the capture point. The base layer alone runs the blur.
 - Backgrounds refresh each frame by default. For static content, use
   `GlassBackdropRefresh::OnDemand` and mark the backdrop changed after
   changing the scene or UI, or writing to the source image on the GPU.

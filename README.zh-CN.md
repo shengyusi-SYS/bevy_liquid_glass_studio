@@ -26,7 +26,7 @@ cargo run --locked --example minimal
 ```toml
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["bevy_winit", "default_font", "x11", "wayland"] }
-bevy_liquid_glass = { git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git", tag = "v0.1.0" }
+bevy_liquid_glass = { git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git", branch = "main" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
@@ -43,8 +43,12 @@ winit = { version = "0.30", default-features = false, features = ["wayland-dlope
 
 ## 渲染行为
 
-- 每台相机在绘制第一个可见玻璃表面之前捕获场景和已绘制的 UI。同一相机上的玻璃共享这份背景，
-  之后绘制的 UI 保持清晰。也可以通过 `GlassBackdrop.source` 指定一张与渲染目标等大的图像。
+- 默认情况下，同一相机上的玻璃共享首个基础玻璃表面之前已绘制的场景和 UI。
+  也可以通过 `GlassBackdrop.source` 指定一张与渲染目标等大的图像。
+- 要让透镜折射玻璃面板，先绘制面板，再绘制带 `GlassLayer(1)` 的 `GlassNode`。
+  在透镜之前绘制的文字会参与折射，之后绘制的文字保持原样。
+  对于细笔画，可启用 `GlassStyle.smooth_refraction` 让轮廓内外的图像平滑衔接。
+  同一相机上编号相同的节点和玻璃组共用一次局部复制。采样时机由绘制顺序决定，只有基础层执行模糊。
 - 背景默认逐帧刷新。静态背景可使用 `GlassBackdropRefresh::OnDemand`，更改场景或 UI，
   或通过 GPU 写入源图像后，将 `GlassBackdrop` 标记为已更改。
 - 库面向原生 SDR UI。玻璃组支持平移和轴对齐缩放，并继承组容器或其祖先的裁剪。

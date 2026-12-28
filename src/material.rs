@@ -144,11 +144,18 @@ pub(crate) struct GlassUniform {
     pub glare_opposite_strength: f32,
     pub lighting_gain: f32,
     pub edge_feather: f32,
+    pub smooth_refraction: u32,
+    pub capture_origin: Vec2,
     pub tint: Vec4,
 }
 
 impl GlassUniform {
-    pub fn new(style: &GlassStyle, target_size: Vec2, scale_factor: f32) -> Self {
+    pub fn new(
+        style: &GlassStyle,
+        target_size: Vec2,
+        scale_factor: f32,
+        capture: &crate::ui::BackdropImages,
+    ) -> Self {
         let tint = style.tint.to_linear();
         let (lighting_gain, edge_feather) = match style.lighting {
             GlassLighting::Stable => (1414.213562 / 900.0, 0.9 * scale_factor),
@@ -158,7 +165,7 @@ impl GlassUniform {
             }
         };
         Self {
-            target_size,
+            target_size: capture.size.as_vec2(),
             scale_factor,
             // Only the individual entry point reads these fields. Groups carry
             // their geometry in GlassGroupUniform instead.
@@ -168,7 +175,8 @@ impl GlassUniform {
             refraction_distance: style.refraction_distance,
             refractive_index: style.refractive_index,
             dispersion: style.dispersion,
-            blur_edge: u32::from(style.blur_edge),
+            // A raw capture binds the same texture twice. Never sample both slots.
+            blur_edge: u32::from(style.blur_edge || capture.blur_size.is_none()),
             fresnel_range: style.fresnel_range,
             fresnel_hardness: style.fresnel_hardness,
             fresnel_strength: style.fresnel_strength,
@@ -180,6 +188,8 @@ impl GlassUniform {
             glare_opposite_strength: style.glare_opposite_strength,
             lighting_gain,
             edge_feather,
+            smooth_refraction: u32::from(style.smooth_refraction),
+            capture_origin: capture.origin.as_vec2(),
             tint: Vec4::new(tint.red, tint.green, tint.blue, tint.alpha),
         }
     }

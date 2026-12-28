@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use bevy::{
     asset::AssetId,
     camera::visibility::VisibilitySystems,
-    ecs::system::SystemParam,
+    ecs::{lifecycle::HookContext, system::SystemParam, world::DeferredWorld},
     prelude::*,
     ui::{ComputedStackIndex, UiSystems},
 };
 
 use crate::{
-    GlassNode, GlassShape, GlassStatistics, GlassStyle,
+    GlassLayer, GlassNode, GlassShape, GlassStatistics, GlassStyle,
+    layer::LayerBackdrops,
     material::{
         GlassGroupMaterial, GlassGroupShape, GlassGroupUniform, GlassUniform, MAX_GROUP_SHAPES,
     },
@@ -47,6 +48,7 @@ pub struct GlassMember {
 #[derive(Component, Reflect, Clone, Debug)]
 #[reflect(Component, Default, Clone)]
 #[require(Node)]
+#[component(on_add = mount_surface)]
 pub struct GlassGroup {
     pub style: GlassStyle,
     /// Smooth union distance in logical pixels. Zero makes a hard union.
@@ -78,15 +80,43 @@ pub(crate) struct StandaloneMember {
 pub(crate) struct GroupSurface;
 
 #[derive(Component)]
-struct GroupSurfaceEntity(Entity);
+pub(crate) struct GroupLayout {
+    surface: Entity,
+    // Includes standalone overflow, which samples the same layer as the union.
+    pub members: Vec<Entity>,
+}
 
-#[derive(Component, Default)]
-struct GroupMembers(Vec<Entity>);
+// Mount with the group so the child participates in the same style and layout
+// pass. Creating a Node during PostUpdate can miss a style engine's preparation.
+fn mount_surface(mut world: DeferredWorld, HookContext { entity, .. }: HookContext) {
+    if world.get::<GroupLayout>(entity).is_some() {
+        return;
+    }
+    let mut commands = world.commands();
+    let surface = commands
+        .spawn((
+            Name::new("Glass group surface"),
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Px(0.0),
+                height: Val::Px(0.0),
+                ..default()
+            },
+            ZIndex(-1),
+            Pickable::IGNORE,
+            GroupSurface,
+            ChildOf(entity),
+        ))
+        .id();
+    commands.entity(entity).insert(GroupLayout {
+        surface,
+        members: Vec::new(),
+    });
+}
 
 #[derive(Default)]
 struct MembershipState {
     owners: HashMap<Entity, Entity>,
-    groups: HashMap<Entity, Vec<Entity>>,
     candidates: HashSet<Entity>,
     dirty_groups: HashSet<Entity>,
     visited: HashSet<Entity>,
@@ -170,7 +200,7 @@ struct GroupChanges<'w, 's> {
             Without<GroupSurface>,
             Or<(
                 Changed<GlassGroup>,
-                Changed<GroupMembers>,
+                Changed<GroupLayout>,
                 Changed<ComputedNode>,
                 Changed<UiGlobalTransform>,
                 Changed<ComputedUiTargetCamera>,
@@ -199,6 +229,8 @@ struct GroupChanges<'w, 's> {
     removed_cameras: RemovedComponents<'w, 's, BackdropImages>,
     removed_clips: RemovedComponents<'w, 's, CalculatedClip>,
     removed_surfaces: RemovedComponents<'w, 's, GroupSurface>,
+    removed_layers: RemovedComponents<'w, 's, GlassLayer>,
+    layers: Query<'w, 's, (Entity, Ref<'static, GlassLayer>), With<GlassGroup>>,
 }
 
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
@@ -235,22 +267,19 @@ fn synchronize_membership(
     mut commands: Commands,
     mut state: Local<MembershipState>,
     mut statistics: ResMut<GlassStatistics>,
-    groups: Query<(Entity, Option<&GroupSurfaceEntity>), With<GlassGroup>>,
-    surface_entities: Query<&GroupSurfaceEntity>,
-    surfaces: Query<(), With<GroupSurface>>,
+    groups: Query<(), With<GlassGroup>>,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
     members: Query<
         (Option<&GroupMember>, Option<&StandaloneMember>),
         (With<GlassMember>, Without<GlassNode>),
     >,
-    mut group_members: Query<&mut GroupMembers>,
+    mut layouts: Query<&mut GroupLayout>,
     mut changes: MembershipChanges,
 ) {
     let started = statistics.collect_timings.then(std::time::Instant::now);
     let MembershipState {
         owners,
-        groups: memberships,
         candidates,
         dirty_groups,
         visited,
@@ -271,47 +300,14 @@ fn synchronize_membership(
         if groups.contains(group) {
             continue;
         }
-        if let Some(previous) = memberships.get(&group) {
-            candidates.extend(previous.iter().copied());
+        if let Ok(layout) = layouts.get(group) {
+            candidates.extend(layout.members.iter().copied());
+            commands.entity(layout.surface).try_despawn();
+            commands.entity(group).remove::<GroupLayout>();
         }
-        if let Ok(surface) = surface_entities.get(group) {
-            if surfaces.contains(surface.0) {
-                commands.entity(surface.0).despawn();
-            }
-            commands
-                .entity(group)
-                .remove::<(GroupSurfaceEntity, GroupMembers)>();
-        }
-        dirty_groups.insert(group);
     }
-    for group in &changes.added_groups {
-        let Ok((_, previous)) = groups.get(group) else {
-            continue;
-        };
-        if previous.is_none_or(|surface| !surfaces.contains(surface.0)) {
-            let surface = commands
-                .spawn((
-                    Name::new("Glass group surface"),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Px(0.0),
-                        height: Val::Px(0.0),
-                        ..default()
-                    },
-                    ZIndex(-1),
-                    Pickable::IGNORE,
-                    GroupSurface,
-                    ChildOf(group),
-                ))
-                .id();
-            commands
-                .entity(group)
-                .insert((GroupSurfaceEntity(surface), GroupMembers::default()));
-        }
-        dirty_groups.insert(group);
-        walk.push(group);
-    }
-    if candidates.is_empty() && walk.is_empty() && dirty_groups.is_empty() {
+    walk.extend(changes.added_groups.iter());
+    if candidates.is_empty() && walk.is_empty() {
         if let Some(started) = started {
             statistics.membership_sync_us = started.elapsed().as_secs_f64() * 1_000_000.0;
         }
@@ -345,15 +341,17 @@ fn synchronize_membership(
             continue;
         }
         if let Some(previous) = previous {
-            if let Some(members) = memberships.get_mut(&previous) {
-                members.retain(|member| *member != entity);
+            if let Ok(mut layout) = layouts.get_mut(previous) {
+                layout.members.retain(|member| *member != entity);
+                dirty_groups.insert(previous);
             }
             owners.remove(&entity);
-            dirty_groups.insert(previous);
         }
-        if let Some(next) = next {
+        if let Some(next) = next
+            && let Ok(mut layout) = layouts.get_mut(next)
+        {
             owners.insert(entity, next);
-            memberships.entry(next).or_default().push(entity);
+            layout.members.push(entity);
             dirty_groups.insert(next);
         } else if let Ok(mut entity) = commands.get_entity(entity) {
             entity.remove::<(GroupMember, StandaloneMember)>();
@@ -362,21 +360,11 @@ fn synchronize_membership(
 
     for group in dirty_groups.drain() {
         statistics.membership_rebuilds += 1;
-        if !groups.contains(group) {
-            memberships.remove(&group);
+        let Ok(mut layout) = layouts.get_mut(group) else {
             continue;
-        }
-        let members_in_group = memberships.entry(group).or_default();
+        };
+        let members_in_group = &mut layout.members;
         members_in_group.sort_unstable_by_key(|entity| entity.to_bits());
-        let fused = &members_in_group[..members_in_group.len().min(MAX_GLASS_GROUP_NODES)];
-        if let Ok(mut current) = group_members.get_mut(group) {
-            if current.0.as_slice() != fused {
-                current.0.clear();
-                current.0.extend_from_slice(fused);
-            }
-        } else {
-            commands.entity(group).insert(GroupMembers(fused.to_vec()));
-        }
         for (index, entity) in members_in_group.iter().copied().enumerate() {
             let Ok((previous, standalone)) = members.get(entity) else {
                 continue;
@@ -410,12 +398,12 @@ fn synchronize_groups(
     mut materials: ResMut<Assets<GlassGroupMaterial>>,
     mut image_events: MessageReader<AssetEvent<Image>>,
     cameras: Query<&BackdropImages>,
+    layers: Res<LayerBackdrops>,
     groups: Query<
         (
             Entity,
             &GlassGroup,
-            &GroupSurfaceEntity,
-            &GroupMembers,
+            &GroupLayout,
             &ComputedNode,
             &UiGlobalTransform,
             &ComputedUiTargetCamera,
@@ -475,6 +463,12 @@ fn synchronize_groups(
         }
     }
     dirty.extend(changes.groups.iter());
+    material_dirty.extend(changes.removed_layers.read());
+    for (entity, layer) in &changes.layers {
+        if layers.is_changed() || layer.is_changed() {
+            material_dirty.insert(entity);
+        }
+    }
     dirty.extend(changes.members.iter().map(|member| member.group));
     for entity in changes.removed_clips.read() {
         if let Ok((member, ..)) = members.get(entity) {
@@ -534,21 +528,33 @@ fn synchronize_groups(
             geometry.apply(&mut computed, &mut transform);
         }
     }
+    let resolve = |group, camera: &ComputedUiTargetCamera| {
+        let camera = camera.get()?;
+        let base = cameras.get(camera).ok()?;
+        let layer = changes
+            .layers
+            .get(group)
+            .ok()
+            .map(|(_, id)| id.into_inner());
+        Some((
+            base.size.as_vec2(),
+            layers.get(camera, layer).unwrap_or(base),
+        ))
+    };
     for group_entity in dirty.drain() {
         let refresh_binding = material_dirty.remove(&group_entity);
-        let Ok((_, glass, surface, group_members, parent, parent_transform, camera)) =
-            groups.get(group_entity)
+        let Ok((_, glass, layout, parent, parent_transform, camera)) = groups.get(group_entity)
         else {
             continue;
         };
         let Ok((entity, _, mut node, mut computed, mut transform, material)) =
-            surfaces.get_mut(surface.0)
+            surfaces.get_mut(layout.surface)
         else {
             continue;
         };
         statistics.group_updates += 1;
         shapes.clear();
-        for member in &group_members.0 {
+        for member in layout.members.iter().take(MAX_GLASS_GROUP_NODES) {
             let Ok((_, glass, computed, transform, stack, visibility, clip)) = members.get(*member)
             else {
                 continue;
@@ -599,7 +605,7 @@ fn synchronize_groups(
             continue;
         }
         let scale_factor = parent.inverse_scale_factor().recip();
-        let Some(backdrop) = camera.get().and_then(|camera| cameras.get(camera).ok()) else {
+        let Some((target_size, backdrop)) = resolve(group_entity, camera) else {
             if material.is_some() {
                 commands
                     .entity(entity)
@@ -607,7 +613,7 @@ fn synchronize_groups(
             }
             continue;
         };
-        let uniform = GlassUniform::new(&glass.style, backdrop.size.as_vec2(), scale_factor);
+        let uniform = GlassUniform::new(&glass.style, target_size, scale_factor, backdrop);
         let mut bounds = Rect::from_center_size(packed[0].center, packed[0].half_size * 2.0);
         for shape in &packed[1..] {
             bounds = bounds.union(Rect::from_center_size(shape.center, shape.half_size * 2.0));
@@ -676,13 +682,13 @@ fn synchronize_groups(
         }
     }
     for group_entity in material_dirty.drain() {
-        let Ok((_, _, surface, .., camera)) = groups.get(group_entity) else {
+        let Ok((_, glass, layout, parent, _, camera)) = groups.get(group_entity) else {
             continue;
         };
-        let Ok((entity, _, _, _, _, material)) = surfaces.get_mut(surface.0) else {
+        let Ok((entity, _, _, _, _, material)) = surfaces.get_mut(layout.surface) else {
             continue;
         };
-        let Some(backdrop) = camera.get().and_then(|camera| cameras.get(camera).ok()) else {
+        let Some((target_size, backdrop)) = resolve(group_entity, camera) else {
             if material.is_some() {
                 commands
                     .entity(entity)
@@ -693,6 +699,21 @@ fn synchronize_groups(
         if let Some(material) = material
             && let Some(mut current) = materials.get_mut(&material.0)
         {
+            let uniform = GlassUniform::new(
+                &glass.style,
+                target_size,
+                parent.inverse_scale_factor().recip(),
+                backdrop,
+            );
+            if current.uniform == uniform
+                && current.source_image == backdrop.source
+                && current.blurred_image == backdrop.blurred
+                && !modified_images.contains(&backdrop.source.id())
+                && !modified_images.contains(&backdrop.blurred.id())
+            {
+                continue;
+            }
+            current.uniform = uniform;
             // Modified Images need fresh GPU bindings even if handles are equal.
             current.source_image = backdrop.source.clone();
             current.blurred_image = backdrop.blurred.clone();

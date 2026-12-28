@@ -14,7 +14,7 @@ use bevy::{
     shader::Shader,
 };
 
-use super::ExtractedBackdrops;
+use super::{ExtractedBackdrops, LayerKey};
 
 const BLUR_SHADER: Handle<Shader> = uuid_handle!("bcb10b45-d0e6-4719-9bc8-46ed7e476680");
 
@@ -168,7 +168,7 @@ struct PreparedDownsample {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct PreparedBlurs(HashMap<Entity, PreparedBlur>);
+pub(super) struct PreparedBlurs(HashMap<LayerKey, PreparedBlur>);
 
 pub(super) fn prepare(
     backdrops: Res<ExtractedBackdrops>,
@@ -181,9 +181,8 @@ pub(super) fn prepare(
 ) {
     prepared
         .0
-        .retain(|entity, _| backdrops.0.contains_key(entity));
-    for (entity, backdrop) in &backdrops.0 {
-        let config = &backdrop.images;
+        .retain(|entity, _| backdrops.images.contains_key(entity));
+    for (entity, config) in &backdrops.images {
         let Some(blur_size) = config.blur_size else {
             prepared.0.remove(entity);
             continue;
@@ -297,7 +296,7 @@ pub(super) fn prepare(
 impl PreparedBlurs {
     pub(super) fn ready(
         &self,
-        camera: Entity,
+        camera: LayerKey,
         pipeline: &BlurPipeline,
         cache: &PipelineCache,
     ) -> bool {
@@ -312,7 +311,7 @@ impl PreparedBlurs {
 
     pub(super) fn render(
         &self,
-        camera: Entity,
+        camera: LayerKey,
         pipeline: &BlurPipeline,
         cache: &PipelineCache,
         images: &RenderAssets<GpuImage>,

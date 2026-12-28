@@ -12,6 +12,7 @@ Install `LiquidGlassPlugin`, configure a camera with `GlassBackdrop`, and attach
 | `material` + glass shader | Single/union SDF coverage, refraction, dispersion, Fresnel, glare, tint and union shadow |
 | `material_cache` | Intern immutable independent-node materials by their encoded uniform and image identities, without retaining unused assets |
 | `ui` | Connect layout/camera targets to material assets; manage target images |
+| `layer` | Fit reusable capture regions to visible surfaces on each camera |
 | `group` | Resolve descendant membership, maintain a union surface and synchronize its bounds/material |
 | `render` | Extract camera/node data, request a native UI pass segment and record shared capture/blur work |
 | `render::blur` | Cache the two Gaussian passes, uniforms and texture bindings |
@@ -19,27 +20,36 @@ Install `LiquidGlassPlugin`, configure a camera with `GlassBackdrop`, and attach
 
 ## Frame flow
 
-The native UI phase remains responsible for drawing UI geometry. The library
-requests a `UiPassSegments` callback before the first glass node. Bevy preserves
-that boundary while preparing batches, renders the prefix with native draw
-commands and closes the render pass. The callback copies that result into the
-camera's source image and runs the shared blur passes in the same command
-encoder. Bevy then draws the remaining UI. Foreground
-text and controls therefore remain sharp. The first glass node may be an
-individual surface or a group's union surface; group members do not draw a
-second glass material. The library does not replace the Core2d/Core3d UI systems
-or insert synthetic phase items. Bevy owns viewport, draw ranges, diagnostics
-and per-frame segment cleanup; the callback only records glass background work.
+The library requests a `UiPassSegments` callback before the first visible
+surface of each live layer. Bevy preserves that boundary when batching,
+draws the preceding UI and closes the render pass. The callback copies the
+result into the layer's source image. Only the base layer runs the shared
+blur passes. Bevy then draws the remaining UI, keeping foreground text and
+controls sharp. Bevy owns viewport, draw ranges, diagnostics and per-frame
+segment cleanup.
 
 Each configured camera owns its backdrop images. A camera without glass nodes
 uses normal UI drawing. `GlassBackdrop.source` can instead provide an existing
 full-target image, so applications retain control over background generation.
 
-All glass nodes on a target sample one shared capture. Later glass nodes do not
-recapture earlier glass or intervening UI. Background UI should precede the
-first glass node. This explicit first-version semantic avoids a blur pass for
-every surface; additional capture groups can be introduced without changing
-how applications describe node styles.
+### Layered sampling
+
+Omitting `GlassLayer` or using ID zero selects the camera's base backdrop.
+A nonzero ID on a `GlassNode` or `GlassGroup` selects a fresh snapshot of the
+composited UI, including earlier glass. The first visible surface with that ID
+defines the boundary in native draw order. IDs are local to a camera and do
+not change z-order. For example, draw a panel, then two lenses with ID 1,
+then their labels. The lenses see the panel and share a snapshot. Use a new
+ID for a third lens that should also see the first two.
+
+Each additional active ID costs one UI pass boundary and a GPU copy of the
+union of its visible bounds, padded for refraction and blending. Reuse an ID
+for surfaces that see the same content. The crop follows physical coordinates,
+reuses its texture during motion, and releases it when the layer disappears.
+Both shader inputs use this same image, preserving blur applied below without
+a second blur chain. Lighting still uses the full target dimensions.
+`GlassStatistics.layer_pixels` counts active crop pixels and
+`layer_allocations` counts texture allocations since startup.
 
 ## Fused groups
 
@@ -50,13 +60,12 @@ and shadow; it contains no ignored geometry settings. `blend_radius` controls
 smooth union in logical pixels; zero gives a hard union. A member outside all
 groups has no glass surface; replace it with `GlassNode` to make it independent.
 
-On hierarchy/component changes, the `group` module resolves affected membership and creates an
-internal `GroupSurface` child behind the container's content. After layout and
-backdrop preparation, dirty groups gather their visible members and expand combined bounds
-for blending and shadow, and updates the surface's `ComputedNode` and
-`UiGlobalTransform` in the same frame. The member nodes retain native layout,
-children and input. The group shader shades the union silhouette, including its
-shadow, rather than applying a rectangular shadow to the bounds.
+Adding a group creates its internal `GroupSurface` child before style and
+layout processing. The child draws behind the container's content. After
+layout, dirty groups collect visible shapes and update the surface bounds
+and transform to include blending and shadow. The member nodes retain native
+layout, children and input. The group shader shades the union silhouette
+and its shadow.
 
 Each group retains its member list; structural edits rebalance affected groups
 in stable entity order. Geometry, transform, clipping, visibility and style changes
@@ -85,7 +94,7 @@ itself should hold the glass controls and their foreground content.
 Target size or blur-resolution changes create new image handles, invalidating
 ordinary material bindings. Auto uses half-size blur images at radii of at least
 8 physical pixels; FullResolution keeps the reference convolution. Radius zero
-uses the raw image directly and allocates no blur intermediates. Raw captures
+uses the raw image directly and allocates no blur intermediates. Base captures
 remain full-size. Each axis scales its kernel radius and texel step to the blur
 image dimensions, preserving logical-pixel units at different DPI values.
 Blur uniforms and bind groups are cached by texture identity, size and radius.
@@ -95,8 +104,8 @@ fragment storage buffer; no compute pipeline or second GPU device is needed.
 Background refresh policy is independent of node geometry/style. EveryFrame
 records capture/blur each frame; OnDemand uses an input revision and records work
 only when invalidated. Configuration, source-asset events and target metadata
-advance the revision; callers mark GlassBackdrop changed after other scene/UI or
-GPU content updates. Render-world texture-view identities invalidate recreated GPU
+advance the revision. Moving a local crop refreshes that layer. Mark `GlassBackdrop`
+changed after changing underlying UI, including lower glass, or writing GPU content. Render-world texture-view identities invalidate recreated GPU
 resources. A shared atomic completion revision is set only after all required GPU
 commands were recorded successfully; shader/image preparation delays remain pending.
 Cached frames need no UI pass segment, and resume ordinary UI drawing directly.
@@ -116,6 +125,14 @@ use logical pixels; the UI's computed scale is applied when constructing GPU
 data. `refraction_distance` is the original model's dimensionless distance
 multiplier. Fresnel/glare range controls retain the original falloff model and
 are not literal pixel widths.
+
+For sharp details crossing a lens, `GlassStyle.smooth_refraction` uses a
+continuous displacement profile instead of placing the largest shift at the
+silhouette. At normalized depth `t` through the rim, the multiplier is
+`(4t(1-t))²`. The value and slope vanish at both ends, and the peak uses the
+same `max_refraction_offset()` bound. Keep this shift small compared with the
+rim thickness when crossing text. The option is independent of capture
+order and adds no texture samples.
 
 `GlassLighting::Stable` fixes lighting gain at `sqrt(2)*1000/900` and edge
 feathering at 0.9 logical pixels, scaled for DPI. `OriginalCanvas` preserves the
